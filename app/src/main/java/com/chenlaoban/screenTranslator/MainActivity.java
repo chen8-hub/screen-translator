@@ -25,6 +25,7 @@ import android.os.Build;
 public class MainActivity extends Activity {
     private static final int REQ_CAPTURE = 1001;
     private CheckBox consentOverlay, consentCapture, consentNetwork;
+    private boolean pendingCapture = false;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -42,7 +43,7 @@ public class MainActivity extends Activity {
         consentCapture = addConsent(root,
                 "我同意录屏截图：每 2.5 秒截一次屏，只在本机识别文字。图片不保存、不上传、不记录。系统还会再弹窗确认一次。");
         consentNetwork = addConsent(root,
-                "我同意联网翻译：识别出的屏幕文字会发给第三方免费接口（Google，失败时 MyMemory），对方能看到这些文字和您的 IP 地址。本软件不发图片、不发账号、不另外收集数据。注意：屏幕上的聊天、账号等私密文字也会被识别发送，敏感页面请先停止，不要开启。");
+                "我同意联网翻译：识别出的屏幕文字会通过网址参数（GET）发给第三方免费接口（Google，失败时 MyMemory），对方能看到这些文字和您的 IP 地址，其服务器日志可能留存，留存多久按对方政策，本软件无法删除。本软件不发图片、不发账号、不另外收集数据。注意：屏幕上的聊天、账号等私密文字也会被识别发送，敏感页面请先停止，不要开启。");
 
         TextView note = new TextView(this);
         note.setText("\n随时可停：长按屏幕上的「译」小球，或点通知栏「停止」，立即停止并释放录屏。停止后不留任何记录。\n");
@@ -52,6 +53,14 @@ public class MainActivity extends Activity {
         start.setText("三项都同意，开启实时翻译");
         start.setOnClickListener(v -> startFlow());
         root.addView(start);
+
+        // 撤回任一项同意 = 立即停止正在运行的翻译（同意可随时撤回）
+        android.widget.CompoundButton.OnCheckedChangeListener revoke = (b, checked) -> {
+            if (!checked) stopService(new Intent(this, OverlayService.class));
+        };
+        consentOverlay.setOnCheckedChangeListener(revoke);
+        consentCapture.setOnCheckedChangeListener(revoke);
+        consentNetwork.setOnCheckedChangeListener(revoke);
 
         Button stop = new Button(this);
         stop.setText("停止");
@@ -82,13 +91,31 @@ public class MainActivity extends Activity {
                     Uri.parse("package:" + getPackageName())));
             return;
         }
-        // 通知权限（可选）：给了才能在通知栏看到运行状态和「停止」；不给也能长按小球停止，不强制
+        // 通知权限（可选）：给了才能在通知栏看到运行状态和「停止」；不给也能长按小球停止，不强制。
+        // 先等通知弹窗处理完再弹录屏确认，两个系统弹窗同时弹会互相取消。
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pendingCapture = true;
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1002);
+            return;
         }
+        requestCapture();
+    }
+
+    private void requestCapture() {
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // 通知给不给都继续（可选权限），但三项同意若已被撤回则不开启
+        if (requestCode == 1002 && pendingCapture) {
+            pendingCapture = false;
+            if (consentOverlay.isChecked() && consentCapture.isChecked() && consentNetwork.isChecked()) {
+                requestCapture();
+            }
+        }
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {

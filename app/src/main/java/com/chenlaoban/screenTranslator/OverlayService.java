@@ -128,7 +128,8 @@ public class OverlayService extends Service {
         panel.setTextSize(15);
         panel.setMaxLines(14);
         panel.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        wm.addView(panel, params(width - 40, WindowManager.LayoutParams.WRAP_CONTENT, 20, height - 520));
+        wm.addView(panel, params(width - 40, WindowManager.LayoutParams.WRAP_CONTENT, 20,
+                Math.max(0, height - 520)));
 
         bubble = new TextView(this);
         bubble.setText("译");
@@ -149,12 +150,15 @@ public class OverlayService extends Service {
                         startX = bp.x; startY = bp.y; downAt = System.currentTimeMillis();
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        bp.x = startX + (int) (e.getRawX() - downX);
-                        bp.y = startY + (int) (e.getRawY() - downY);
+                        bp.x = Math.max(0, Math.min(width - 120, startX + (int) (e.getRawX() - downX)));
+                        bp.y = Math.max(0, Math.min(height - 120, startY + (int) (e.getRawY() - downY)));
                         wm.updateViewLayout(bubble, bp);
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (System.currentTimeMillis() - downAt > 700) stopSelf(); // 长按停止
+                        // 长按停止：按住超 700ms 且几乎没移动才算，避免慢慢拖动时误停
+                        boolean barelyMoved = Math.abs(e.getRawX() - downX) < 24
+                                && Math.abs(e.getRawY() - downY) < 24;
+                        if (barelyMoved && System.currentTimeMillis() - downAt > 700) stopSelf();
                         return true;
                 }
                 return false;
@@ -183,11 +187,19 @@ public class OverlayService extends Service {
                     .addOnSuccessListener(result -> {
                         bmp.recycle(); // 图片用完即销毁，不保存、不上传
                         String text = assembleText(result);
-                        if (text.isEmpty() || text.equals(lastText) || mostlyChinese(text)) { busy = false; return; }
+                        if (text.isEmpty() || text.equals(lastText)) { busy = false; return; }
+                        if (mostlyChinese(text)) {
+                            lastText = text;
+                            panel.setText("【当前屏幕以中文为主，无需翻译】");
+                            busy = false; return;
+                        }
                         lastText = text;
                         final String original = text;
                         Translator.toChinese(text, r -> handler.post(() -> {
+                            busy = false;
                             if (!running || panel == null) return;
+                            // 翻译失败不记为已处理，下一轮同屏会自动重试
+                            if ("无".equals(r.source)) lastText = "";
                             // 原文对照显示：译文在上、原文在下，不确定处明确标注
                             StringBuilder sb = new StringBuilder();
                             sb.append("【译文】").append(r.zh);
@@ -195,7 +207,6 @@ public class OverlayService extends Service {
                             sb.append("\n【原文·").append(r.source).append("】")
                               .append(original.length() > 600 ? original.substring(0, 600) + "…" : original);
                             panel.setText(sb.toString());
-                            busy = false;
                         }));
                     })
                     .addOnFailureListener(e -> { bmp.recycle(); busy = false; });
@@ -233,7 +244,16 @@ public class OverlayService extends Service {
     private String assembleText(com.google.mlkit.vision.text.Text result) {
         StringBuilder out = new StringBuilder();
         java.util.Set<String> seenLines = new java.util.HashSet<>();
-        for (com.google.mlkit.vision.text.Text.TextBlock block : result.getTextBlocks()) {
+        // 按阅读顺序排段落（上→下、左→右），OCR 返回顺序不保证，乱序会让整段译文错位
+        java.util.List<com.google.mlkit.vision.text.Text.TextBlock> blocks =
+                new java.util.ArrayList<>(result.getTextBlocks());
+        blocks.sort((a, b) -> {
+            android.graphics.Rect ra = a.getBoundingBox(), rb = b.getBoundingBox();
+            if (ra == null || rb == null) return 0;
+            int dy = ra.top - rb.top;
+            return Math.abs(dy) > 24 ? dy : ra.left - rb.left;
+        });
+        for (com.google.mlkit.vision.text.Text.TextBlock block : blocks) {
             StringBuilder para = new StringBuilder();
             for (com.google.mlkit.vision.text.Text.Line line : block.getLines()) {
                 String t = line.getText().trim().replaceAll("\\s+", " ");

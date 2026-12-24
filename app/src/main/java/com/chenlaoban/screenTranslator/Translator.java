@@ -33,10 +33,11 @@ public class Translator {
     }
     public interface Callback { void onResult(Result r); }
 
-    private static final int MAX_CHUNK = 1200; // 单次送译上限，按段落/句子切，不硬截断句中
+    private static final int MAX_CHUNK = 800; // 单次送译上限（GET 网址长度有限），按段落/句子切，不硬截断句中
 
     public static void toChinese(String text, Callback cb) {
         new Thread(() -> {
+          try {
             List<String> chunks = splitByParagraph(text);
             StringBuilder out = new StringBuilder();
             StringBuilder warn = new StringBuilder();
@@ -52,6 +53,10 @@ public class Translator {
                 }
             }
             cb.onResult(new Result(out.toString(), source, warn.toString()));
+          } catch (Exception e) {
+            // 任何异常都必须回调，否则上层会一直等、停止刷新
+            cb.onResult(new Result("（翻译失败，请对照原文，稍后再试）", "无", "本次未译出"));
+          }
         }).start();
     }
 
@@ -86,6 +91,8 @@ public class Translator {
             + "|\\bv?\\d+\\.\\d+(?:\\.\\d+){1,3}\\b"                         // 版本号 1.2.3
             + "|\\b\\d[\\d,]*(?:\\.\\d+)?\\s?(?:%|MB|GB|TB|KB|ms|s|min|h|km|m|cm|mm|kg|g|mAh|USD|CNY|RMB|\\$|€|£|¥)(?![A-Za-z0-9])" // 带单位数字
             + "|\\b[A-Z][A-Z0-9_]{2,}\\b"                                  // 全大写缩写 API/USB 等
+            + "|\\b\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}\\b|\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b" // 日期/时间原样保留
+            + "|[$€£¥]\\s?\\d[\\d,]*(?:\\.\\d+)?"                                  // 货币金额 $19.99
             + "|\\b(?:Android|iPhone|iPad|iOS|macOS|Windows|Linux|GitHub|Google|Apple|Microsoft|"
             + "Bluetooth|Wi-Fi|USB|CPU|GPU|RAM|AI|API|SDK|URL|PDF|APK|App)\\b)");
 
@@ -122,7 +129,7 @@ public class Translator {
         int gScore = qualityScore(chunk, gRestored);
         String chosen = gRestored, source = "Google";
         // 择优：Google 失败或质量明显差，才用备用接口，避免同一文字发给两家
-        if (gScore < 60) {
+        if (gScore < 60 && looksEnglish(chunk)) {
             String mm = myMemory(p.text);
             String mmRestored = mm == null ? null : restore(mm, p.kept);
             if (qualityScore(chunk, mmRestored) > gScore) { chosen = mmRestored; source = "MyMemory（备用接口）"; }
@@ -130,7 +137,15 @@ public class Translator {
         if (chosen == null) {
             return new Result("（翻译失败：免费接口限流或没网，请对照原文，稍后再试）", "无", "本次未译出");
         }
-        return new Result(chosen, source, uncertainty(chunk, chosen, source));
+        String warn = uncertainty(chunk, chosen, source);
+        for (String kept : p.kept) {
+            if (!chosen.contains(kept)) { // 保护标记被接口吞掉，术语/数字可能已丢失
+                warn = warn.isEmpty() ? "⚠专有名词/数字可能丢失，请对照原文"
+                        : warn + "；⚠专有名词/数字可能丢失，请对照原文";
+                break;
+            }
+        }
+        return new Result(chosen, source, warn);
     }
 
     /** 质量分 0-100：有中文、残留英文少、数字齐全、长度合理则高。 */
@@ -157,7 +172,8 @@ public class Translator {
     }
     static boolean numbersPreserved(String src, String zh) {
         List<String> a = numbers(src), b = numbers(zh);
-        // 译文里数字个数或数值与原文不一致即视为对不上（中文数字写法也算不一致，宁可提醒）
+        // 按集合比对：中文语序可能让数字换位置，换位不算错；个数/数值变了才提醒
+        java.util.Collections.sort(a); java.util.Collections.sort(b);
         return a.equals(b);
     }
 
@@ -180,12 +196,21 @@ public class Translator {
         return w.toString();
     }
 
+    /** MyMemory 备用按英文源翻译；日/韩/俄等文字喂给它只会译错，宁可不用。 */
+    static boolean looksEnglish(String s) {
+        for (char c : s.toCharArray()) {
+            if ((c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7AF)
+                    || (c >= 0x0400 && c <= 0x04FF)) return false;
+        }
+        return true;
+    }
+
     private static String get(String url) {
         try {
             HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(8000); c.setReadTimeout(8000);
             c.setRequestProperty("User-Agent", "Mozilla/5.0");
-            if (c.getResponseCode() != 200) return null;
+            if (c.getResponseCode() != 200) { c.disconnect(); return null; }
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                 char[] buf = new char[8192]; int n;
@@ -211,6 +236,16 @@ public class Translator {
     }
 
     private static String myMemory(String text) {
+        // MyMemory 单次上限约 500 字，超长整段送过去必失败，按 450 字分段送
+        if (text.length() > 450) {
+            StringBuilder all = new StringBuilder();
+            for (int i = 0; i < text.length(); i += 450) {
+                String part = myMemory(text.substring(i, Math.min(text.length(), i + 450)));
+                if (part == null) return null;
+                all.append(part);
+            }
+            return all.toString();
+        }
         try {
             String q = URLEncoder.encode(text, "UTF-8");
             String body = get("https://api.mymemory.translated.net/get?q=" + q + "&langpair=en|zh-CN");
