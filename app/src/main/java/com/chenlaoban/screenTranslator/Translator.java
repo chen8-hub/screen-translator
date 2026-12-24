@@ -9,6 +9,13 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.io.OutputStream;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -17,8 +24,11 @@ import java.util.regex.Pattern;
  * 1) 整段上下文翻译：按段落切分、整段一次送译，不逐词/逐行翻，避免断章取义。
  * 2) 术语/事实保护：网址、邮箱、代码标识、版本号、带单位数字、占位符先替换成占位标记，
  *    译完原样还原，防止被译错、改数字。常见品牌/技术词保留原文。
- * 3) 接口择优：优先质量更好的 Google 免费接口；结果明显异常（为空、几乎没译、残留大段英文）
- *    才切 MyMemory 备用接口，并按质量分选较好的一个。默认不把同一段文字同时发给两家（少暴露）。
+ * 3) 接口择优：优先 Google 免费接口；失败/质量差时依次切微软 Edge 免费接口、MyMemory，
+ *    按质量分选较好的一个。默认不把同一段文字同时发给多家（少暴露）。
+ *    （Google 接口在国内网络可能连不上，微软通道是为此准备的第二通道。）
+ * 5) 内存缓存：同一段文字译过就不再重复请求（只存内存，停止服务即清空，不落盘）。
+ * 6) 多段并行翻译、单接口失败自动重试一次，长屏幕出译文更快、更稳。
  * 4) 不确定标注：数字对不上、残留未译、用了备用接口等情况在结果里明确标注，提醒对照原文。
  * 都不用付费、不用注册 key。Google 为非官方免费网页接口，可能限流/失效。
  */
@@ -35,15 +45,28 @@ public class Translator {
 
     private static final int MAX_CHUNK = 800; // 单次送译上限（GET 网址长度有限），按段落/句子切，不硬截断句中
 
+    // 内存缓存（最多 200 段）：只存内存、不落盘；服务停止时 clearCache() 清空
+    private static final Map<String, Result> CACHE = Collections.synchronizedMap(
+            new LinkedHashMap<String, Result>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Result> e) {
+                    return size() > 200;
+                }
+            });
+    public static void clearCache() { CACHE.clear(); }
+
     public static void toChinese(String text, Callback cb) {
         new Thread(() -> {
           try {
             List<String> chunks = splitByParagraph(text);
+            // 多段并行（最多 3 线程），结果按原顺序拼回
+            ExecutorService pool = Executors.newFixedThreadPool(Math.min(3, chunks.size()));
+            List<Future<Result>> futures = new ArrayList<>();
+            for (String chunk : chunks) futures.add(pool.submit(() -> translateChunkCached(chunk)));
             StringBuilder out = new StringBuilder();
             StringBuilder warn = new StringBuilder();
             String source = "Google";
-            for (String chunk : chunks) {
-                Result r = translateChunk(chunk);
+            for (Future<Result> f : futures) {
+                Result r = f.get();
                 if (out.length() > 0) out.append("\n\n");
                 out.append(r.zh);
                 if (!"Google".equals(r.source)) source = r.source;
@@ -52,12 +75,21 @@ public class Translator {
                     warn.append(r.warning);
                 }
             }
+            pool.shutdown();
             cb.onResult(new Result(out.toString(), source, warn.toString()));
           } catch (Exception e) {
             // 任何异常都必须回调，否则上层会一直等、停止刷新
             cb.onResult(new Result("（翻译失败，请对照原文，稍后再试）", "无", "本次未译出"));
           }
         }).start();
+    }
+
+    private static Result translateChunkCached(String chunk) {
+        Result hit = CACHE.get(chunk);
+        if (hit != null) return hit;
+        Result r = translateChunk(chunk);
+        if (!"无".equals(r.source)) CACHE.put(chunk, r); // 失败不缓存，下轮重试
+        return r;
     }
 
     /** 按段落切；段落太长再按句末标点切，尽量不把一句话切成两半。 */
@@ -128,7 +160,13 @@ public class Translator {
         String gRestored = g == null ? null : restore(g, p.kept);
         int gScore = qualityScore(chunk, gRestored);
         String chosen = gRestored, source = "Google";
-        // 择优：Google 失败或质量明显差，才用备用接口，避免同一文字发给两家
+        // 择优：Google 失败或质量明显差，才依次试微软、MyMemory，避免同一文字发给多家
+        if (gScore < 60) {
+            String ms = microsoft(p.text);
+            String msRestored = ms == null ? null : restore(ms, p.kept);
+            int msScore = qualityScore(chunk, msRestored);
+            if (msScore > gScore) { chosen = msRestored; source = "微软（备用接口）"; gScore = msScore; }
+        }
         if (gScore < 60 && looksEnglish(chunk)) {
             String mm = myMemory(p.text);
             String mmRestored = mm == null ? null : restore(mm, p.kept);
@@ -208,7 +246,7 @@ public class Translator {
     private static String get(String url) {
         try {
             HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(8000); c.setReadTimeout(8000);
+            c.setConnectTimeout(6000); c.setReadTimeout(8000);
             c.setRequestProperty("User-Agent", "Mozilla/5.0");
             if (c.getResponseCode() != 200) { c.disconnect(); return null; }
             StringBuilder sb = new StringBuilder();
@@ -223,10 +261,65 @@ public class Translator {
         } catch (Exception e) { return null; }
     }
 
+    /** 带一次重试的 GET：网络抖动时不用等下一轮 2.5 秒。 */
+    private static String getRetry(String url) {
+        String r = get(url);
+        if (r == null) {
+            try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+            r = get(url);
+        }
+        return r;
+    }
+
+    private static String postJson(String url, String json, String authToken) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(6000); c.setReadTimeout(8000);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            c.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (authToken != null) c.setRequestProperty("Authorization", "Bearer " + authToken);
+            c.setDoOutput(true);
+            try (OutputStream os = c.getOutputStream()) { os.write(json.getBytes(StandardCharsets.UTF_8)); }
+            if (c.getResponseCode() != 200) { c.disconnect(); return null; }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[8192]; int n;
+                while ((n = br.read(buf)) != -1) {
+                    sb.append(buf, 0, n);
+                    if (sb.length() > 1_000_000) return null;
+                }
+            } finally { c.disconnect(); }
+            return sb.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    // 微软 Edge 免费翻译通道：先取匿名令牌（缓存 8 分钟），再 POST 翻译。不用注册、不用 key；
+    // 同样是非官方免费通道，可能限流/失效，失败自动落到下一通道。
+    private static volatile String msToken = null;
+    private static volatile long msTokenAt = 0;
+    private static String microsoft(String text) {
+        try {
+            if (msToken == null || System.currentTimeMillis() - msTokenAt > 8 * 60_000) {
+                String t = getRetry("https://edge.microsoft.com/translate/auth");
+                if (t == null || t.trim().isEmpty()) return null;
+                msToken = t.trim(); msTokenAt = System.currentTimeMillis();
+            }
+            String json = "[{\"Text\":" + org.json.JSONObject.quote(text) + "}]";
+            String body = postJson(
+                "https://api-edge.cognitive.microsofttranslator.com/translate?from=auto&to=zh-Hans&api-version=3.0",
+                json, msToken);
+            if (body == null) { msToken = null; return null; } // 令牌可能过期，下次重取
+            String out = new JSONArray(body).getJSONObject(0)
+                    .getJSONArray("translations").getJSONObject(0).getString("text");
+            return (out == null || out.trim().isEmpty()) ? null : out;
+        } catch (Exception e) { return null; }
+    }
+
     private static String google(String text) {
         try {
             String q = URLEncoder.encode(text, "UTF-8");
-            String body = get("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=" + q);
+            String body = getRetry("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=" + q);
             if (body == null) return null;
             JSONArray parts = new JSONArray(body).getJSONArray(0);
             StringBuilder sb = new StringBuilder();
@@ -248,7 +341,7 @@ public class Translator {
         }
         try {
             String q = URLEncoder.encode(text, "UTF-8");
-            String body = get("https://api.mymemory.translated.net/get?q=" + q + "&langpair=en|zh-CN");
+            String body = getRetry("https://api.mymemory.translated.net/get?q=" + q + "&langpair=en|zh-CN");
             if (body == null || body.contains("MYMEMORY WARNING")) return null;
             String out = new org.json.JSONObject(body).getJSONObject("responseData").getString("translatedText");
             return (out == null || out.trim().isEmpty() || out.contains("MYMEMORY WARNING")) ? null : out;

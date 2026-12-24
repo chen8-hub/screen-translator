@@ -1,20 +1,26 @@
 plugins { id 'com.android.application' }
 
 android {
-    namespace 'com.chenlaoban.screenTranslator'
+    // 包名全小写：大写包名在部分打包/安装环节会被拒绝或警告
+    namespace 'com.chenlaoban.screentranslator'
     compileSdk 34
     defaultConfig {
-        applicationId 'com.chenlaoban.screenTranslator'
+        applicationId 'com.chenlaoban.screentranslator'
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName '1.1'
+        versionCode 3
+        versionName '1.2'
     }
     buildTypes { release { minifyEnabled false } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    // 不做架构拆分：只出一个通用 APK，避免下载时选错包装不上
 }
 
 dependencies {
-    // 免费、离线 OCR（Google ML Kit 基础版，模型随包打包，不联网、不花钱）
+    // 免费、离线 OCR（Google ML Kit，模型随包打包，不联网、不花钱）
+    // 四个语种包：拉丁(英/法/德等) + 中文 + 日文 + 韩文，运行时自动选识别最好的
     implementation 'com.google.mlkit:text-recognition:16.0.1'
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+    implementation 'com.google.mlkit:text-recognition-japanese:16.0.1'
+    implementation 'com.google.mlkit:text-recognition-korean:16.0.1'
 }
