@@ -1,0 +1,110 @@
+package com.chenlaoban.screenTranslator;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.os.Build;
+
+/**
+ * 最高要求：不侵犯用户任何权益。
+ * 三项同意默认不勾，必须用户逐项明确勾选；任一项不同意，软件不运行。
+ * 不收集、不保存、不上传多余数据：截图只在本机识别文字，图片不上传；
+ * 联网只把识别出的文字发给免费翻译接口。
+ */
+public class MainActivity extends Activity {
+    private static final int REQ_CAPTURE = 1001;
+    private CheckBox consentOverlay, consentCapture, consentNetwork;
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(48, 56, 48, 48);
+
+        TextView title = new TextView(this);
+        title.setText("手机实时翻译\n\n开启前请逐项确认。不同意任何一项，软件不会运行，也不会偷偷开启。\n");
+        title.setTextSize(17);
+        root.addView(title);
+
+        consentOverlay = addConsent(root,
+                "我同意悬浮窗：翻译结果盖在别的软件上面显示。不做其他事。");
+        consentCapture = addConsent(root,
+                "我同意录屏截图：每 2.5 秒截一次屏，只在本机识别文字。图片不保存、不上传、不记录。系统还会再弹窗确认一次。");
+        consentNetwork = addConsent(root,
+                "我同意联网翻译：识别出的屏幕文字会发给第三方免费接口（Google，失败时 MyMemory），对方能看到这些文字和您的 IP 地址。本软件不发图片、不发账号、不另外收集数据。注意：屏幕上的聊天、账号等私密文字也会被识别发送，敏感页面请先停止，不要开启。");
+
+        TextView note = new TextView(this);
+        note.setText("\n随时可停：长按屏幕上的「译」小球，或点通知栏「停止」，立即停止并释放录屏。停止后不留任何记录。\n");
+        root.addView(note);
+
+        Button start = new Button(this);
+        start.setText("三项都同意，开启实时翻译");
+        start.setOnClickListener(v -> startFlow());
+        root.addView(start);
+
+        Button stop = new Button(this);
+        stop.setText("停止");
+        stop.setOnClickListener(v -> stopService(new Intent(this, OverlayService.class)));
+        root.addView(stop);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        setContentView(scroll);
+    }
+
+    private CheckBox addConsent(LinearLayout root, String text) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText(text);
+        cb.setChecked(false); // 默认不同意，必须本人明确勾选
+        root.addView(cb);
+        return cb;
+    }
+
+    private void startFlow() {
+        if (!consentOverlay.isChecked() || !consentCapture.isChecked() || !consentNetwork.isChecked()) {
+            Toast.makeText(this, "三项都勾选同意才能开启；不同意就不运行", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "先在系统设置里允许悬浮窗，回来再点开启", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        // 通知权限（可选）：给了才能在通知栏看到运行状态和「停止」；不给也能长按小球停止，不强制
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1002);
+        }
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_CAPTURE && resultCode == RESULT_OK && data != null) {
+            Intent svc = new Intent(this, OverlayService.class);
+            svc.putExtra("resultCode", resultCode);
+            svc.putExtra("data", data);
+            svc.putExtra("consentOverlay", consentOverlay.isChecked());
+            svc.putExtra("consentCapture", consentCapture.isChecked());
+            svc.putExtra("consentNetwork", consentNetwork.isChecked());
+            startForegroundService(svc);
+            Toast.makeText(this, "已开启，切到要翻译的软件", Toast.LENGTH_SHORT).show();
+            moveTaskToBack(true);
+        } else if (requestCode == REQ_CAPTURE) {
+            Toast.makeText(this, "您没同意录屏，软件不运行", Toast.LENGTH_SHORT).show();
+        }
+    }
+}

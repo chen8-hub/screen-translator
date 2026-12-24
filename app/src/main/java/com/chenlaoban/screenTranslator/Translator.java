@@ -1,0 +1,222 @@
+package com.chenlaoban.screenTranslator;
+
+import org.json.JSONArray;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 免费翻译，真实准确优先（但任何机器翻译都不能保证 100% 准确）：
+ * 1) 整段上下文翻译：按段落切分、整段一次送译，不逐词/逐行翻，避免断章取义。
+ * 2) 术语/事实保护：网址、邮箱、代码标识、版本号、带单位数字、占位符先替换成占位标记，
+ *    译完原样还原，防止被译错、改数字。常见品牌/技术词保留原文。
+ * 3) 接口择优：优先质量更好的 Google 免费接口；结果明显异常（为空、几乎没译、残留大段英文）
+ *    才切 MyMemory 备用接口，并按质量分选较好的一个。默认不把同一段文字同时发给两家（少暴露）。
+ * 4) 不确定标注：数字对不上、残留未译、用了备用接口等情况在结果里明确标注，提醒对照原文。
+ * 都不用付费、不用注册 key。Google 为非官方免费网页接口，可能限流/失效。
+ */
+public class Translator {
+    public static class Result {
+        public final String zh;        // 译文（已还原术语）
+        public final String source;    // 接口来源说明
+        public final String warning;   // 不确定标注，没有则为 ""
+        Result(String zh, String source, String warning) {
+            this.zh = zh; this.source = source; this.warning = warning;
+        }
+    }
+    public interface Callback { void onResult(Result r); }
+
+    private static final int MAX_CHUNK = 1200; // 单次送译上限，按段落/句子切，不硬截断句中
+
+    public static void toChinese(String text, Callback cb) {
+        new Thread(() -> {
+            List<String> chunks = splitByParagraph(text);
+            StringBuilder out = new StringBuilder();
+            StringBuilder warn = new StringBuilder();
+            String source = "Google";
+            for (String chunk : chunks) {
+                Result r = translateChunk(chunk);
+                if (out.length() > 0) out.append("\n\n");
+                out.append(r.zh);
+                if (!"Google".equals(r.source)) source = r.source;
+                if (!r.warning.isEmpty() && warn.indexOf(r.warning) < 0) {
+                    if (warn.length() > 0) warn.append("；");
+                    warn.append(r.warning);
+                }
+            }
+            cb.onResult(new Result(out.toString(), source, warn.toString()));
+        }).start();
+    }
+
+    /** 按段落切；段落太长再按句末标点切，尽量不把一句话切成两半。 */
+    static List<String> splitByParagraph(String text) {
+        List<String> chunks = new ArrayList<>();
+        for (String para : text.split("\n\\s*\n")) {
+            String p = para.trim();
+            if (p.isEmpty()) continue;
+            while (p.length() > MAX_CHUNK) {
+                int cut = -1;
+                for (int i = Math.min(MAX_CHUNK, p.length() - 1); i > MAX_CHUNK / 2; i--) {
+                    char c = p.charAt(i);
+                    if (c == '.' || c == '!' || c == '?' || c == '。' || c == '！' || c == '？' || c == '\n') { cut = i + 1; break; }
+                }
+                if (cut < 0) cut = MAX_CHUNK;
+                chunks.add(p.substring(0, cut).trim());
+                p = p.substring(cut).trim();
+            }
+            if (!p.isEmpty()) chunks.add(p);
+        }
+        if (chunks.isEmpty()) chunks.add(text.trim());
+        return chunks;
+    }
+
+    // ---- 术语/事实保护 ----
+    private static final Pattern PROTECT = Pattern.compile(
+            "(https?://\\S+|www\\.\\S+"                                   // 网址
+            + "|[\\w.+-]+@[\\w-]+\\.[\\w.-]+"                              // 邮箱
+            + "|\\{[^}]{1,30}\\}|%\\d*\\$?[sdif]|\\$\\{[^}]{1,30}\\}"      // 占位符
+            + "|\\b\\w+(?:\\.\\w+){2,}\\b"                                  // 包名/域名式标识 a.b.c
+            + "|\\bv?\\d+\\.\\d+(?:\\.\\d+){1,3}\\b"                         // 版本号 1.2.3
+            + "|\\b\\d[\\d,]*(?:\\.\\d+)?\\s?(?:%|MB|GB|TB|KB|ms|s|min|h|km|m|cm|mm|kg|g|mAh|USD|CNY|RMB|\\$|€|£|¥)(?![A-Za-z0-9])" // 带单位数字
+            + "|\\b[A-Z][A-Z0-9_]{2,}\\b"                                  // 全大写缩写 API/USB 等
+            + "|\\b(?:Android|iPhone|iPad|iOS|macOS|Windows|Linux|GitHub|Google|Apple|Microsoft|"
+            + "Bluetooth|Wi-Fi|USB|CPU|GPU|RAM|AI|API|SDK|URL|PDF|APK|App)\\b)");
+
+    static class Protected {
+        String text; final List<String> kept = new ArrayList<>();
+    }
+    static Protected protect(String s) {
+        Protected p = new Protected();
+        Matcher m = PROTECT.matcher(s);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String token = "ZXQ" + p.kept.size() + "QXZ";
+            p.kept.add(m.group());
+            m.appendReplacement(sb, Matcher.quoteReplacement(token));
+        }
+        m.appendTail(sb);
+        p.text = sb.toString();
+        return p;
+    }
+    static String restore(String s, List<String> kept) {
+        String out = s;
+        for (int i = 0; i < kept.size(); i++) {
+            // 接口可能把标记改大小写或加空格，宽松匹配还原
+            out = out.replaceAll("(?i)Z\\s*X\\s*Q\\s*" + i + "\\s*Q\\s*X\\s*Z",
+                    Matcher.quoteReplacement(kept.get(i)));
+        }
+        return out;
+    }
+
+    private static Result translateChunk(String chunk) {
+        Protected p = protect(chunk);
+        String g = google(p.text);
+        String gRestored = g == null ? null : restore(g, p.kept);
+        int gScore = qualityScore(chunk, gRestored);
+        String chosen = gRestored, source = "Google";
+        // 择优：Google 失败或质量明显差，才用备用接口，避免同一文字发给两家
+        if (gScore < 60) {
+            String mm = myMemory(p.text);
+            String mmRestored = mm == null ? null : restore(mm, p.kept);
+            if (qualityScore(chunk, mmRestored) > gScore) { chosen = mmRestored; source = "MyMemory（备用接口）"; }
+        }
+        if (chosen == null) {
+            return new Result("（翻译失败：免费接口限流或没网，请对照原文，稍后再试）", "无", "本次未译出");
+        }
+        return new Result(chosen, source, uncertainty(chunk, chosen, source));
+    }
+
+    /** 质量分 0-100：有中文、残留英文少、数字齐全、长度合理则高。 */
+    static int qualityScore(String src, String zh) {
+        if (zh == null || zh.trim().isEmpty()) return 0;
+        int score = 100;
+        int zhChars = 0, latin = 0;
+        for (char c : zh.toCharArray()) {
+            if (c >= 0x4E00 && c <= 0x9FFF) zhChars++;
+            else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) latin++;
+        }
+        if (zhChars == 0) score -= 70;                       // 几乎没译成中文
+        if (latin > zhChars * 2 && latin > 20) score -= 30;  // 残留大段英文
+        if (!numbersPreserved(src, zh)) score -= 25;         // 数字对不上
+        if (zh.trim().equals(src.trim())) score -= 60;       // 原样返回
+        return Math.max(0, score);
+    }
+
+    static List<String> numbers(String s) {
+        List<String> list = new ArrayList<>();
+        Matcher m = Pattern.compile("\\d[\\d,]*(?:\\.\\d+)?").matcher(s);
+        while (m.find()) list.add(m.group().replace(",", ""));
+        return list;
+    }
+    static boolean numbersPreserved(String src, String zh) {
+        List<String> a = numbers(src), b = numbers(zh);
+        // 译文里数字个数或数值与原文不一致即视为对不上（中文数字写法也算不一致，宁可提醒）
+        return a.equals(b);
+    }
+
+    static String uncertainty(String src, String zh, String source) {
+        StringBuilder w = new StringBuilder();
+        if (!numbersPreserved(src, zh)) w.append("⚠数字与原文可能不一致，请对照原文核对");
+        int zhChars = 0, latin = 0;
+        for (char c : zh.toCharArray()) {
+            if (c >= 0x4E00 && c <= 0x9FFF) zhChars++;
+            else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) latin++;
+        }
+        if (latin > zhChars * 2 && latin > 20) {
+            if (w.length() > 0) w.append("；");
+            w.append("⚠有部分内容未译出");
+        }
+        if (source.contains("备用")) {
+            if (w.length() > 0) w.append("；");
+            w.append("⚠本次为备用接口，准确度较低");
+        }
+        return w.toString();
+    }
+
+    private static String get(String url) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(8000); c.setReadTimeout(8000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (c.getResponseCode() != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[8192]; int n;
+                while ((n = br.read(buf)) != -1) {
+                    sb.append(buf, 0, n);
+                    if (sb.length() > 1_000_000) return null; // 响应过大直接放弃，防内存被撑爆
+                }
+            } finally { c.disconnect(); }
+            return sb.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    private static String google(String text) {
+        try {
+            String q = URLEncoder.encode(text, "UTF-8");
+            String body = get("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=" + q);
+            if (body == null) return null;
+            JSONArray parts = new JSONArray(body).getJSONArray(0);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.length(); i++) sb.append(parts.getJSONArray(i).getString(0));
+            return sb.length() == 0 ? null : sb.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    private static String myMemory(String text) {
+        try {
+            String q = URLEncoder.encode(text, "UTF-8");
+            String body = get("https://api.mymemory.translated.net/get?q=" + q + "&langpair=en|zh-CN");
+            if (body == null || body.contains("MYMEMORY WARNING")) return null;
+            String out = new org.json.JSONObject(body).getJSONObject("responseData").getString("translatedText");
+            return (out == null || out.trim().isEmpty() || out.contains("MYMEMORY WARNING")) ? null : out;
+        } catch (Exception e) { return null; }
+    }
+}
